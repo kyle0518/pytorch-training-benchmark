@@ -1,137 +1,60 @@
-<a name="readme-top"></a>
+# GPU Benchmark
 
+Measure **training throughput** for ResNet-50, Swin V2 Tiny or ViT-B/16 on one GPU or a CPU. A run performs forward, cross-entropy loss, backward and AdamW updates on synthetic 3 × 224 × 224 images. No dataset, pretrained weights or network access are needed after installation.
 
-<!-- PROJECT LOGO -->
-<br />
-<div align="center">
-  <!-- <a href="https://github.com/kai271828">
-    <img src="images/logo.png" alt="Logo" width="80" height="80">
-  </a> -->
+The report separates time spent on training steps from end-to-end time that also includes fetching and transferring batches. This is a speed test, not a model accuracy benchmark.
 
-  <h3 align="center">GPU Benchmark </h3>
+## Quick start
 
-  <p align="center">
-    A simple PyTorch benchmark for testing the GPU performance of deep learning training
-    <!-- <br />
-    <a href="https://github.com/kai271828"><strong>Explore the docs »</strong></a>
-    <br />
-    <br />
-    <a href="https://github.com/kai271828">View Demo</a>
-    ·
-    <a href="https://github.com/kai271828/.../issues">Report Bug</a>
-    ·
-    <a href="https://github.com/kai271828/.../issues">Request Feature</a>
-  </p> -->
-</div>
+Use an isolated Python 3.11 or 3.12 environment. Install a matching pair of [PyTorch and TorchVision builds](https://pytorch.org/get-started/previous-versions/) for your GPU driver or CPU, then install the remaining requirements. For example, on Linux x86-64 **without a GPU**:
 
+```sh
+python -m pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r requirements.txt
+python run_benchmark.py --task resnet --device cpu --batch-size 1 --workers 0 --warmup-steps 1 --steps 1 --exp_name smoke --jsonl smoke.jsonl
+```
 
+Look for `BENCHMARK RESULTS` in `smoke.log` and one new JSON object in `smoke.jsonl`. The smoke test should report `"model": "resnet50"`, `"steps": 1`, `"samples": 1`, and positive throughput. A single step checks the installation, not sustained speed.
 
-<!-- TABLE OF CONTENTS -->
+## Run a benchmark
+
+For a CUDA installation, try a controlled run before the full suite:
+
+```sh
+python run_benchmark.py --task resnet --device cuda:0 --precision fp16 --batch-size 16 --workers 2 --warmup-steps 10 --steps 100 --exp_name trial --jsonl trial.jsonl
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--task` | `resnet` → `resnet50`, `swintransformer` → `swin_v2_t`, `vit` → `vit_b_16` |
+| `--device` | `cpu`, `cuda` or `cuda:N`. If omitted, select CUDA when available, otherwise CPU. An explicit CUDA request never falls back to CPU. |
+| `--precision` | `fp32` (default), `fp16` (CUDA only) or `bf16` (native support required on CUDA). Mixed precision uses autocast. |
+| `--compile_model` | Enable `torch.compile`; requires a working compiler backend. |
+| `--batch-size` | Exact batch size. Omit for a memory-based estimate adjusted for precision and compilation. If memory runs out, set a smaller value. |
+| `--warmup-steps` / `--steps` | By default, run 5 unmeasured training batches (10 when compiled), then enough full batches for 10,000 images rounded down, at least one batch. |
+| `--workers` / `--seed` | Loader processes (CPU: 0, CUDA: automatic; 0 disables multiprocessing) and PyTorch seed (default 0). A seed does not make hardware timings deterministic. |
+
+For the CUDA matrix, run `sh run_benchmark.sh trial` on Linux or `run_benchmark.bat trial` in Windows Command Prompt. Both delegate to `python run_benchmark.py --suite --device cuda --exp_name trial --jsonl trial.jsonl`. Each combination runs in a fresh process. If worker IPC is unavailable or batches time out after 60 seconds, use `--workers 0` with the Python command. The suite skips known unsupported modes, records failures, and exits nonzero if any attempted run fails. To cap the matrix cost, add `--steps 10 --warmup-steps 2 --batch-size 4` to the Python suite command.
+
+## Interpret the numbers
+
+- `step_samples_per_second` divides all measured samples by the sum of training-step durations. CUDA uses synchronized events on the selected device; CPU uses a monotonic clock. Data loading and host-to-device copies are outside the step timer.
+- `wall_samples_per_second` includes batch retrieval, transfer, training and synchronization over the measured loop, excluding model construction and warm-up. A large gap can indicate a slow input pipeline.
+- `peak_allocated_bytes` is peak PyTorch tensor memory on the selected GPU during measurement, not total card usage. It is null on CPU. `skipped_updates` counts measured FP16 steps where the gradient scaler reduced its scale; samples still count toward throughput.
+- Text logs and optional JSONL results **append**. Use an existing output directory and different paths for the two files. Each result includes device, versions, seed, batch size, model, precision, compile and TF32 flags. FP32 runs can use TF32 on supported GPUs.
+
+For fair comparisons, fix batch size, precision, workers and compiler mode, repeat runs on an idle machine, and compare the same metric. Automatic batch sizes differ by configuration. Synthetic input does not reproduce your storage or augmentation pipeline.
+
+## Verification and contributions
+
+Run `python -m unittest -v` from the repository root. Tests include a real CPU training step and CLI output checks; mocked CUDA selection and suite tests do **not** validate GPU speed, compilation or driver compatibility. For timing changes, include the command, environment, before/after JSON records and a regression test. Remove any private paths from logs before sharing.
+
+## Historical results
+
+These are the original reported samples/second and plots, not a rerun with the current timing method. The historical table labels one column **ViT-S**; the current `vit` task constructs **ViT-B/16**. Do not treat those values as a like-for-like baseline. A check mark denotes compilation, and N/A means unreported or untested.
+
 <details>
-  <summary>Table of Contents</summary>
-  <ol>
-    <li>
-      <a href="#about-this-repository">About This Repository</a>
-    </li>
-    <li>
-      <a href="#getting-started">Getting Started</a>
-      <ul>
-        <li><a href="#installation">Installation</a></li>
-      </ul>
-    </li>
-    <li>
-      <a href="#usage">Usage</a>
-    </li>
-    <li>
-      <a href="#reference-result">Reference Result</a>
-    </li>
-  </ol>
-</details>
-
-
-
-<!-- ABOUT THE PROJECT -->
-## About This Repository
-
-This repository contains a simple PyTorch benchmark for testing GPU performance during deep learning training. It benchmarks popular models including ResNet50, Vision Transformer (ViT-S), and Swin Transformer v2 (Tiny) to help you evaluate your GPU's performance for deep learning workloads.
-
-
-
-<!-- ### Built With -->
-
-<!-- This section should list any major frameworks/libraries used to bootstrap your project. Leave any add-ons/plugins for the acknowledgements section. Here are a few examples. -->
-
-<!-- * [![Python][Next.js]][Next-url]
-* [![React][React.js]][React-url]
-* [![Vue][Vue.js]][Vue-url]
-* [![Angular][Angular.io]][Angular-url]
-* [![Svelte][Svelte.dev]][Svelte-url]
-* [![Laravel][Laravel.com]][Laravel-url]
-* [![Bootstrap][Bootstrap.com]][Bootstrap-url]
-* [![JQuery][JQuery.com]][JQuery-url]
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p> -->
-
-
-
-<!-- GETTING STARTED -->
-## Getting Started
-
-<!-- This is an example of how you may give instructions on setting up your project locally.
-To get a local copy up and running follow these simple example steps. -->
-
-<!-- ### Prerequisites
-
-Install packages through pip.
-* pip
-  ```sh
-  pip install -r requirements.txt
-  ``` -->
-
-### Installation
-
-Install packages through pip or conda.
-
-1. Clone the repo
-   ```sh
-   git clone https://github.com/kai271828/gpu_benchmark.git
-   cd gpu_benchmark
-   ```
-2. Install packages
-   
-   **Option 1: Using pip**
-   ```sh
-   pip install -r requirements.txt
-   ```
-   
-   **Option 2: Using conda environment.yaml**
-   ```sh
-   conda env create -f environment.yml
-   conda activate gpu_benchmark
-   ```
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-
-
-<!-- USAGE EXAMPLES -->
-## Usage
-
-### Linux
-```bash
-sh run_benchmark.sh [YOUR_EXPERIMENT_NAME]
-```
-
-### Windows
-```cmd
-run_benchmark.bat [YOUR_EXPERIMENT_NAME]
-```
-
-
-## Reference Result
-Remember the performance may differ on different machines due to various hardware factors including CPU, RAM, storage, and system configuration.
-
-### Performance Benchmarks (samples/sec)
+<summary>Original GPU comparison and plots</summary>
 
 | GPU Model | VRAM | Precision | Compile | ResNet50 | ViT-S | Swin-v2-T |
 |-----------|------|-----------|---------|----------|-------|-----------|
@@ -176,95 +99,9 @@ Remember the performance may differ on different machines due to various hardwar
 | | | FP16 | ❌ | 779.25 | 384.17 | 355.81 |
 | | | FP16 | ✅ | 1066.69 | 439.50 | 709.32 |
 
-### Legend
-- **Compile**: PyTorch model compilation status
-  - ✅ = torch.compile enabled
-  - ❌ = torch.compile disabled
-- **Precision Types**:
-  - **FP32**: 32-bit floating point
-  - **FP16**: 16-bit floating point (Half precision)
-  - **BF16**: Brain Float 16-bit (Ampere+ architecture)
-- **N/A**: Data not available or not tested
-- **Results**: Measured in samples (3×224×224 images) processed per second during training
 
-> 📊 **Higher values indicate better performance**
-![Alt text](figures/resnet.png)
-![Alt text](figures/swin.png)
-![Alt text](figures/vit.png)
+![Historical ResNet throughput](figures/resnet.png)
+![Historical Swin throughput](figures/swin.png)
+![Historical ViT throughput](figures/vit.png)
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-
-
-<!-- ROADMAP -->
-<!-- ## Roadmap
-
-- [x] Add Changelog
-- [x] Add back to top links
-- [ ] Add Additional Templates w/ Examples
-- [ ] Add "components" document to easily copy & paste sections of the readme
-- [ ] Multi-language Support
-    - [ ] Chinese
-    - [ ] Spanish
-
-See the [open issues](https://github.com/kai271828/Best-README-Template/issues) for a full list of proposed features (and known issues).
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p> -->
-
-<!-- CONTRIBUTING -->
-<!-- ## Contributing
-
-Contributions are what make the open source community such an amazing place to learn, inspire, and create. Any contributions you make are **greatly appreciated**.
-
-If you have a suggestion that would make this better, please fork the repo and create a pull request. You can also simply open an issue with the tag "enhancement".
-Don't forget to give the project a star! Thanks again!
-
-1. Fork the Project
-2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your Changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the Branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p> -->
-
-
-
-<!-- LICENSE -->
-<!-- ## License
-
-Distributed under the MIT License. See `LICENSE.txt` for more information.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p> -->
-
-
-
-<!-- CONTACT -->
-<!-- ## Contact
-
-Your Name - [@your_twitter](https://twitter.com/your_username) - email@example.com
-
-Project Link: [https://github.com/your_username/repo_name](https://github.com/your_username/repo_name)
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p> -->
-
-
-
-<!-- ACKNOWLEDGMENTS -->
-<!-- ## Acknowledgments
-
-Use this space to list resources you find helpful and would like to give credit to. I've included a few of my favorites to kick things off!
-
-* [Choose an Open Source License](https://choosealicense.com)
-* [GitHub Emoji Cheat Sheet](https://www.webpagefx.com/tools/emoji-cheat-sheet)
-* [Malven's Flexbox Cheatsheet](https://flexbox.malven.co/)
-* [Malven's Grid Cheatsheet](https://grid.malven.co/)
-* [Img Shields](https://shields.io)
-* [GitHub Pages](https://pages.github.com)
-* [Font Awesome](https://fontawesome.com)
-* [React Icons](https://react-icons.github.io/react-icons/search)
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p> -->
-
-
-
-<!-- MARKDOWN LINKS & IMAGES -->
+</details>

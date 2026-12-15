@@ -28,6 +28,8 @@ class BenchmarkTests(unittest.TestCase):
         for arguments in [
             ["--steps", "0"], ["--batch-size", "0"], ["--workers", "-1"],
             ["--warmup-steps", "-1"], ["--jsonl", "gpu_benchmark.log"],
+            ["--repeat", "0"], ["--input-mode", "resident", "--workers", "1"],
+            ["--jsonl", "."], ["--exp-name", ""],
         ]:
             with self.subTest(arguments=arguments), self.assertRaises(SystemExit):
                 with contextlib.redirect_stderr(io.StringIO()):
@@ -74,6 +76,53 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertIn("a b.jsonl", cmd)
                 self.assertEqual(cmd[cmd.index("--workers") + 1], "0")
 
+    def test_resident_reuses_one_tensor_pair_while_loader_advances(self):
+        pairs = [(torch.tensor([i]), torch.tensor([i])) for i in range(2)]
+        loader = bench.device_batches(pairs, torch.device("cpu"), "loader")
+        self.assertEqual([int(x.item()) for x, _ in loader], [0, 1])
+        resident = bench.device_batches(pairs, torch.device("cpu"), "resident")
+        first = next(resident)
+        for _ in range(4):
+            self.assertIs(next(resident), first)
+        for bad in [float("nan"), float("inf"), 0.0]:
+            with self.assertRaises(ValueError):
+                bench.summarize([1, bad], 1, 2)
+
+    def test_repeats_never_spawn_recursively_and_complete_after_a_failure(self):
+        args = bench.parse_args(["--task", "vit", "--repeat", "3", "--input-mode", "resident"])
+        with patch.object(subprocess, "run") as run, patch.object(bench.logging, "error"):
+            run.side_effect = [subprocess.CompletedProcess([], code) for code in (0, 1, 0)]
+            failures = bench.launch_trials(args, torch.device("cpu"), "vit", "fp32", False)
+            self.assertEqual(failures, 1)
+            self.assertEqual(run.call_count, 3)
+            for call in run.call_args_list:
+                cmd = call.args[0]
+                self.assertNotIn("--repeat", cmd)
+                self.assertIn("resident", cmd)
+
+    def test_repeated_cpu_training_feeds_a_standalone_report(self):
+        with tempfile.TemporaryDirectory() as work:
+            script = Path(bench.__file__).resolve()
+            command = [
+                sys.executable, str(script), "--task", "resnet", "--device", "cpu",
+                "--batch-size", "1", "--steps", "1", "--warmup-steps", "0",
+                "--repeat", "2", "--input-mode", "resident", "--jsonl", "test.jsonl",
+            ]
+            env = dict(os.environ, OMP_NUM_THREADS="2", MKL_NUM_THREADS="2")
+            subprocess.run(command, cwd=work, env=env, check=True, timeout=240)
+            results = [json.loads(line) for line in (Path(work) / "test.jsonl").read_text().splitlines()]
+            self.assertEqual(len(results), 2)
+            for row in results:
+                self.assertEqual(row["input_mode"], "resident")
+                self.assertEqual(row["workers"], 0)
+                self.assertGreater(row["cpu_threads"], 0)
+                self.assertTrue(math.isfinite(row["final_loss"]))
+            output = subprocess.check_output(
+                [sys.executable, "-S", str(script.with_name("report_benchmark.py")), "test.jsonl"],
+                cwd=work, text=True, timeout=30,
+            )
+            self.assertIn("resident | 2 run(s)", output)
+
     def test_real_cpu_training_and_jsonl(self):
         with tempfile.TemporaryDirectory() as work:
             command = [
@@ -82,7 +131,7 @@ class BenchmarkTests(unittest.TestCase):
                 "--warmup-steps", "1", "--exp_name", "test run", "--jsonl", "results.jsonl",
             ]
             path = Path(work) / "results.jsonl"
-            path.write_text('{"previous":true}\n')
+            path.write_text('{"previous":true}')
             env = dict(os.environ, OMP_NUM_THREADS="2", MKL_NUM_THREADS="2")
             subprocess.run(command, cwd=work, env=env, check=True, timeout=180)
             history, result = map(json.loads, path.read_text().splitlines())

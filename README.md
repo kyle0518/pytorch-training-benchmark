@@ -1,8 +1,8 @@
-# GPU Benchmark
+# PyTorch Training Benchmark
 
 Measure **training throughput** for ResNet-50, Swin V2 Tiny or ViT-B/16 on one GPU or a CPU. A run performs forward, cross-entropy loss, backward and AdamW updates on synthetic 3 × 224 × 224 images. No dataset, pretrained weights or network access are needed after installation.
 
-The report separates time spent on training steps from end-to-end time that also includes fetching and transferring batches. This is a speed test, not a model accuracy benchmark.
+Separate model-step throughput from end-to-end throughput, repeat each trial in a fresh process, and compare **matching** runs from one or more JSONL files. The default data loader generates new inputs. A device-resident mode reuses one batch to isolate the training workload. This is a speed test, not an accuracy benchmark.
 
 ## Quick start
 
@@ -26,20 +26,60 @@ python run_benchmark.py --task resnet --device cuda:0 --precision fp16 --batch-s
 
 | Option | Meaning |
 | --- | --- |
+| `--exp_name` / `--jsonl` | Experiment label and log stem (default `gpu_benchmark`); optional file to append one result per successful trial. `--exp-name` is also supported. |
 | `--task` | `resnet` → `resnet50`, `swintransformer` → `swin_v2_t`, `vit` → `vit_b_16` |
 | `--device` | `cpu`, `cuda` or `cuda:N`. If omitted, select CUDA when available, otherwise CPU. An explicit CUDA request never falls back to CPU. |
 | `--precision` | `fp32` (default), `fp16` (CUDA only) or `bf16` (native support required on CUDA). Mixed precision uses autocast. |
-| `--compile_model` | Enable `torch.compile`; requires a working compiler backend. |
+| `--compile_model` | Enable `torch.compile`; requires a working compiler backend. Also accepts `--compile-model`. |
+| `--input-mode` | `loader` (default): fresh batches. `resident`: prepare one batch on the selected device before timing and reuse it for all steps. Use zero workers. |
+| `--repeat N` | Run each combination N times (default 1). Repeated trials use separate child processes with the same seed and arguments. |
 | `--batch-size` | Exact batch size. Omit for a memory-based estimate adjusted for precision and compilation. If memory runs out, set a smaller value. |
 | `--warmup-steps` / `--steps` | By default, run 5 unmeasured training batches (10 when compiled), then enough full batches for 10,000 images rounded down, at least one batch. |
 | `--workers` / `--seed` | Loader processes (CPU: 0, CUDA: automatic; 0 disables multiprocessing) and PyTorch seed (default 0). A seed does not make hardware timings deterministic. |
 
 For the CUDA matrix, run `sh run_benchmark.sh trial` on Linux or `run_benchmark.bat trial` in Windows Command Prompt. Both delegate to `python run_benchmark.py --suite --device cuda --exp_name trial --jsonl trial.jsonl`. Each combination runs in a fresh process. If worker IPC is unavailable or batches time out after 60 seconds, use `--workers 0` with the Python command. The suite skips known unsupported modes, records failures, and exits nonzero if any attempted run fails. To cap the matrix cost, add `--steps 10 --warmup-steps 2 --batch-size 4` to the Python suite command.
 
+## Repeat and compare
+
+Here is a short CPU exercise, not a claim about hardware speed. Use a **fresh** output file so that earlier runs do not change the counts.
+
+```sh
+python run_benchmark.py --task resnet --device cpu --batch-size 2 --workers 0 \
+  --warmup-steps 1 --steps 3 --repeat 2 --exp_name reference --jsonl trials.jsonl
+python run_benchmark.py --task resnet --device cpu --batch-size 2 --workers 0 \
+  --warmup-steps 1 --steps 3 --repeat 2 --exp_name candidate --jsonl trials.jsonl
+python report_benchmark.py trials.jsonl --baseline reference
+python report_benchmark.py trials.jsonl --baseline reference --format csv > comparison.csv
+```
+
+Expect four JSONL records and two summary rows: `reference` and `candidate`, each with two trials of six measured images per run. The commands intentionally use the same settings. In a real comparison run one on each machine or revision, with a distinct experiment label. To compare two result files:
+
+```sh
+python report_benchmark.py reference.jsonl candidate.jsonl --baseline reference
+```
+
+[The reporter](report_benchmark.py) uses only the Python standard library; no GPU or PyTorch installation is required to read results.
+
+- **Text** (default) shows the median samples/second across trials and `[minimum, maximum]`, separately for step and wall throughput. **CSV** includes the grouping fields, run count, median, minimum, maximum, skipped-update total and largest peak allocation. It writes to stdout. Use a new filename for redirection; never redirect over your input.
+- `--baseline NAME` adds the ratio of each median to the reference median, e.g. `120 / 100 = 1.200x`. The device name and index may differ. The device type, model, batch, workers, CPU threads, precision, input mode, warm-up and measured steps, seed, compile and TF32 flags, and library/runtime versions must match. Incompatible groups and trials with skipped updates show `n/a` (blank CSV field), not a misleading speedup.
+- Reusing the same label and configuration **pools** records across files. Use distinct labels for distinct hosts, especially if both CPUs report only the architecture. An ambiguous baseline is an error. Older records without input mode or thread count are treated as `loader` and unknown threads; they are kept separate from runs with known thread counts.
+- Blank lines are ignored. A malformed or incomplete record stops reporting with its filename and line number. A failed trial writes no success record: check the exit code and the reported run counts. A repeated suite can launch up to `18 × N` processes sequentially. An OS or compiler cache can persist across processes.
+
+### Isolate the input pipeline
+
+```sh
+python run_benchmark.py --task resnet --device cpu --batch-size 2 --workers 0 \
+  --warmup-steps 1 --steps 3 --repeat 2 --input-mode resident \
+  --exp_name resident --jsonl trials.jsonl
+python report_benchmark.py trials.jsonl
+```
+
+This adds a separate group. Resident mode moves one synthetic batch onto the device **before** warm-up or measurement; it does not generate and transfer a new input every step. Forward, loss, backward and AdamW updates still execute on every iteration. A reused batch can quickly overfit and follow a different loss trajectory. Compare resident runs with resident runs, not with loader throughput. The JSON records identify the selected mode.
+
 ## Interpret the numbers
 
 - `step_samples_per_second` divides all measured samples by the sum of training-step durations. CUDA uses synchronized events on the selected device; CPU uses a monotonic clock. Data loading and host-to-device copies are outside the step timer.
-- `wall_samples_per_second` includes batch retrieval, transfer, training and synchronization over the measured loop, excluding model construction and warm-up. A large gap can indicate a slow input pipeline.
+- `wall_samples_per_second` includes batch retrieval, any transfer, training and synchronization over the measured loop, excluding model construction and warm-up. A large gap can indicate a slow input pipeline.
 - `peak_allocated_bytes` is peak PyTorch tensor memory on the selected GPU during measurement, not total card usage. It is null on CPU. `skipped_updates` counts measured FP16 steps where the gradient scaler reduced its scale; samples still count toward throughput.
 - Text logs and optional JSONL results **append**. Use an existing output directory and different paths for the two files. Each result includes device, versions, seed, batch size, model, precision, compile and TF32 flags. FP32 runs can use TF32 on supported GPUs.
 
@@ -47,7 +87,7 @@ For fair comparisons, fix batch size, precision, workers and compiler mode, repe
 
 ## Verification and contributions
 
-Run `python -m unittest -v` from the repository root. Tests include a real CPU training step and CLI output checks; mocked CUDA selection and suite tests do **not** validate GPU speed, compilation or driver compatibility. For timing changes, include the command, environment, before/after JSON records and a regression test. Remove any private paths from logs before sharing.
+Run `python -m unittest -v` from the repository root. Use `python -S -m unittest -v test_report_benchmark.py` to check just the report tool without third-party packages. The full suite includes real CPU loader and resident training, repeated CLI trials, legacy JSONL handling and CSV output; mocked CUDA selection and suite tests do **not** validate GPU speed, compilation or driver compatibility. For timing changes, include the command, environment, before/after JSON records and a regression test. Remove any private paths from logs before sharing.
 
 ## Historical results
 
